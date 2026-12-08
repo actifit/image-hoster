@@ -416,15 +416,62 @@ const HIVE_IMAGES_BASE = config.HIVE_IMAGES_BASE || 'https://images.hive.blog';
 const HIVE_IMAGES_ORIGIN = new URL(HIVE_IMAGES_BASE);
 const AVATAR_TIMEOUT_MS = Number(config.HIVE_AVATAR_TIMEOUT_MS) || 5000;
 const AVATAR_MAX_BYTES = 2 * 1024 * 1024;
+//only these are passed through, by exact type: a looser check would let a header
+//like "image/png, text/html" through, which browsers read as HTML on this origin
+const AVATAR_TYPES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/avif']);
 //avatars change when their owner changes them, so a day, never immutable
 const AVATAR_CACHE_CONTROL = 'public, max-age=86400';
+//a miss is remembered briefly too, so repeated lookups of a missing avatar don't
+//each go to images.hive.blog
+const AVATAR_MISS_CACHE_CONTROL = 'public, max-age=300';
+const AVATAR_HIT_TTL_MS = 24 * 60 * 60 * 1000;
+const AVATAR_MISS_TTL_MS = 5 * 60 * 1000;
+const AVATAR_CACHE_MAX_ENTRIES = 1000;
+const AVATAR_CACHE_MAX_BYTES = 50 * 1024 * 1024;
+//at most this many upstream fetches at once; beyond it, a 404 (not cached), so a
+//flood of names can neither exhaust memory nor get us rate-limited upstream
+const AVATAR_MAX_FETCHES = Number(config.HIVE_AVATAR_MAX_FETCHES) || 20;
 const avatarHttp = require('axios');
 
-app.get('/hive-avatar/:account', async function (req, res){
-	const account = req.params.account;
-	if (typeof account !== 'string' || !HIVE_ACCOUNT_RE.test(account)) {
-		return res.status(400).json({ error: 'invalid account' });
+//account -> { at, avatar: { type, body } | null }, oldest first (a small LRU)
+const avatarCache = new Map();
+let avatarCacheBytes = 0;
+//account -> the fetch in progress, shared by identical concurrent requests
+const avatarFetches = new Map();
+
+function cachedAvatar(account) {
+	const hit = avatarCache.get(account);
+	if (!hit) {
+		return undefined;
 	}
+	if (Date.now() - hit.at > (hit.avatar ? AVATAR_HIT_TTL_MS : AVATAR_MISS_TTL_MS)) {
+		forgetAvatar(account);
+		return undefined;
+	}
+	avatarCache.delete(account);
+	avatarCache.set(account, hit);
+	return hit.avatar;
+}
+
+function forgetAvatar(account) {
+	const hit = avatarCache.get(account);
+	if (hit) {
+		avatarCacheBytes -= hit.avatar ? hit.avatar.body.length : 0;
+		avatarCache.delete(account);
+	}
+}
+
+function rememberAvatar(account, avatar) {
+	forgetAvatar(account);
+	avatarCache.set(account, { at: Date.now(), avatar });
+	avatarCacheBytes += avatar ? avatar.body.length : 0;
+	while (avatarCache.size > AVATAR_CACHE_MAX_ENTRIES || avatarCacheBytes > AVATAR_CACHE_MAX_BYTES) {
+		forgetAvatar(avatarCache.keys().next().value);
+	}
+}
+
+//the avatar as { type, body }, or null when there is none to serve. Never throws.
+async function fetchAvatar(account) {
 	const abort = new AbortController();
 	const timer = setTimeout(() => abort.abort(), AVATAR_TIMEOUT_MS);
 	try {
@@ -442,24 +489,55 @@ app.get('/hive-avatar/:account', async function (req, res){
 			proxy: false
 		});
 		const type = String(answer.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
-		//images only, and never SVG: it can carry script, and would run on this origin
-		if (!type.startsWith('image/') || type.includes('svg')) {
-			return res.status(404).json({ error: 'no avatar' });
+		const body = Buffer.isBuffer(answer.data) ? answer.data : Buffer.from(answer.data || []);
+		if (!AVATAR_TYPES.has(type) || body.length === 0) {
+			return null;
 		}
-		res.set('Cache-Control', AVATAR_CACHE_CONTROL);
-		res.set('X-Content-Type-Options', 'nosniff');
-		res.type(type);
-		return res.send(Buffer.from(answer.data));
+		return { type, body };
 	} catch (err) {
 		//404, timeout, too large, refused redirect: the client falls back on its own
 		const status = err && err.response ? err.response.status : null;
 		if (status !== 404) {
 			console.log('hive avatar ' + account + ' failed: ' + (status || (err && err.message)));
 		}
-		return res.status(404).json({ error: 'no avatar' });
+		return null;
 	} finally {
 		clearTimeout(timer);
 	}
+}
+
+const NO_AVATAR = { error: 'no avatar' };
+
+app.get('/hive-avatar/:account', async function (req, res){
+	const account = req.params.account;
+	if (typeof account !== 'string' || !HIVE_ACCOUNT_RE.test(account)) {
+		return res.status(400).json({ error: 'invalid account' });
+	}
+	let avatar = cachedAvatar(account);
+	if (avatar === undefined) {
+		let pending = avatarFetches.get(account);
+		if (!pending) {
+			if (avatarFetches.size >= AVATAR_MAX_FETCHES) {
+				return res.status(404).json(NO_AVATAR);
+			}
+			pending = fetchAvatar(account).then((found) => {
+				rememberAvatar(account, found);
+				return found;
+			}).finally(() => avatarFetches.delete(account));
+			avatarFetches.set(account, pending);
+		}
+		avatar = await pending;
+	}
+	if (!avatar) {
+		res.set('Cache-Control', AVATAR_MISS_CACHE_CONTROL);
+		return res.status(404).json(NO_AVATAR);
+	}
+	res.set('Cache-Control', AVATAR_CACHE_CONTROL);
+	res.set('X-Content-Type-Options', 'nosniff');
+	//an image never needs to run anything, even if opened directly
+	res.set('Content-Security-Policy', "default-src 'none'; sandbox");
+	res.type(avatar.type);
+	return res.send(avatar.body);
 })
 
 app.get('/:imgParam', async function (req, res){

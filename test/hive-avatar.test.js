@@ -7,11 +7,13 @@ const os = require('os');
 const path = require('path');
 const http = require('http');
 const { spawn } = require('child_process');
+const zlib = require('zlib');
 
 const ROOT = path.join(__dirname, '..');
 const IMG_DIR = '/test-avatars-' + process.pid + '/';
 const imgDir = path.join(ROOT, IMG_DIR);
-const PORT = 40000 + (process.pid % 20000);
+//below the Windows dynamic range, and apart from upload.test.js (20000-39999)
+const PORT = 10000 + (process.pid % 10000);
 const base = 'http://127.0.0.1:' + PORT;
 
 const PNG = Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex');
@@ -50,7 +52,31 @@ function hive(req, res) {
 		return res.end();
 	case 'slowpoke':
 		return; //never answers
+	case 'commy': //a list of types: browsers would read the last one
+		res.writeHead(200, { 'content-type': 'image/png, text/html' });
+		return res.end('<script>alert(1)</script>');
+	case 'empty':
+		res.writeHead(200, { 'content-type': 'image/png' });
+		return res.end();
+	case 'trickle': { //headers at once, then a body too slow to finish in time
+		res.writeHead(200, { 'content-type': 'image/png' });
+		const t = setInterval(() => res.write('x'), 50);
+		res.on('close', () => clearInterval(t));
+		return setTimeout(() => { clearInterval(t); res.end(); }, 3000);
+	}
+	case 'loopy':
+		res.writeHead(302, { location: '/u/loopy/avatar' });
+		return res.end();
+	case 'bomby': //small on the wire, 20 MB once unzipped
+		res.writeHead(200, { 'content-type': 'image/png', 'content-encoding': 'gzip' });
+		return res.end(zlib.gzipSync(Buffer.alloc(20 * 1024 * 1024)));
 	default:
+		if (/^slow[a-z]$/.test(account || '') || account === 'dupe') { //an avatar after 300 ms
+			return setTimeout(() => {
+				res.writeHead(200, { 'content-type': 'image/png' });
+				res.end(PNG);
+			}, 300);
+		}
 		res.writeHead(404);
 		return res.end();
 	}
@@ -63,7 +89,7 @@ test.before(async () => {
 	fs.mkdirSync(imgDir, { recursive: true });
 	cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'image-hoster-'));
 	fs.writeFileSync(path.join(cwd, 'config.json'), JSON.stringify({
-		IMG_DIR, SEC_UPL_KEE: 'k', HIVE_IMAGES_BASE: 'http://127.0.0.1:' + upstreamPort, HIVE_AVATAR_TIMEOUT_MS: 500
+		IMG_DIR, SEC_UPL_KEE: 'k', HIVE_IMAGES_BASE: 'http://127.0.0.1:' + upstreamPort, HIVE_AVATAR_TIMEOUT_MS: 500, HIVE_AVATAR_MAX_FETCHES: 4
 	}));
 	server = spawn(process.execPath, [path.join(ROOT, 'index.js')], { cwd, env: { ...process.env, PORT: String(PORT) }, stdio: ['ignore', 'pipe', 'inherit'] });
 	await new Promise((resolve, reject) => {
@@ -94,7 +120,14 @@ test('a valid account gets its avatar with CORS and a one-day cache', async () =
 	assert.strictEqual(res.headers.get('access-control-allow-origin'), '*');
 	assert.strictEqual(res.headers.get('cache-control'), 'public, max-age=86400');
 	assert.strictEqual(res.headers.get('x-content-type-options'), 'nosniff');
+	assert.strictEqual(res.headers.get('content-security-policy'), "default-src 'none'; sandbox");
 	assert.deepStrictEqual(Buffer.from(await res.arrayBuffer()), PNG);
+	//a second request is served from the cache
+	hits = [];
+	const again = await fetch(base + '/hive-avatar/alice');
+	assert.strictEqual(again.status, 200);
+	assert.deepStrictEqual(Buffer.from(await again.arrayBuffer()), PNG);
+	assert.deepStrictEqual(hits, []);
 });
 
 test('the upstream image type is passed through without its parameters', async () => {
@@ -114,17 +147,41 @@ test('invalid account names get 400 and nothing is fetched', async () => {
 	assert.deepStrictEqual(hits, []);
 });
 
-test('a missing, non-image, SVG, oversized, slow or off-host avatar is a 404', async () => {
-	for (const name of ['ghost', 'texty', 'svgy', 'biggy', 'slowpoke', 'hopper']) {
+test('a missing, non-image, SVG, mixed-type, empty, oversized, zip-bomb, slow, looping or off-host avatar is a 404', async () => {
+	for (const name of ['ghost', 'texty', 'svgy', 'commy', 'empty', 'biggy', 'bomby', 'slowpoke', 'trickle', 'loopy']) {
+		const started = Date.now();
 		const res = await fetch(base + '/hive-avatar/' + name);
 		assert.strictEqual(res.status, 404, name);
 		assert.deepStrictEqual(await res.json(), { error: 'no avatar' });
-		assert.strictEqual(res.headers.get('cache-control'), null, name);
+		//misses are cached briefly, never for a day
+		assert.strictEqual(res.headers.get('cache-control'), 'public, max-age=300', name);
+		assert.ok(Date.now() - started < 2000, name + ' took too long');
 	}
 	//the off-host redirect (to localhost, the same stand-in) was refused, not followed
 	hits = [];
 	assert.strictEqual((await fetch(base + '/hive-avatar/hopper')).status, 404);
 	assert.deepStrictEqual(hits, ['/u/hopper/avatar']);
+	//and the miss is remembered: no second upstream request
+	assert.strictEqual((await fetch(base + '/hive-avatar/hopper')).status, 404);
+	assert.deepStrictEqual(hits, ['/u/hopper/avatar']);
+});
+
+test('identical requests at the same time share one upstream fetch', async () => {
+	hits = [];
+	const all = await Promise.all(Array.from({ length: 5 }, () => fetch(base + '/hive-avatar/dupe')));
+	assert.deepStrictEqual(all.map((r) => r.status), [200, 200, 200, 200, 200]);
+	assert.deepStrictEqual(hits, ['/u/dupe/avatar']);
+});
+
+test('upstream fetches are capped; the overflow gets an uncached 404', async () => {
+	hits = [];
+	const all = await Promise.all('abcdef'.split('').map((c) => fetch(base + '/hive-avatar/slow' + c)));
+	const statuses = all.map((r) => r.status);
+	assert.strictEqual(statuses.filter((s) => s === 200).length, 4);
+	assert.strictEqual(hits.length, 4);
+	for (const r of all.filter((x) => x.status === 404)) {
+		assert.strictEqual(r.headers.get('cache-control'), null);
+	}
 });
 
 test('the image catch-all and the retired routes are unchanged', async () => {
