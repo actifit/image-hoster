@@ -406,6 +406,62 @@ async function deleteFileAWS(fileName){
 	console.log('done');
 }*/
 
+//Hive account avatars, for clients that need them CORS-clean (the Hive Runner
+//game paints them onto WebGL textures, and images.hive.blog's final image has no
+//CORS header). The caller gives an account NAME only, never a URL, so this can
+//not be used as an open proxy: the only thing ever fetched is the avatar of a
+//valid Hive account, from images.hive.blog, and redirects may not leave that host.
+const HIVE_ACCOUNT_RE = /^[a-z][a-z0-9.-]{2,15}$/;
+const HIVE_IMAGES_BASE = config.HIVE_IMAGES_BASE || 'https://images.hive.blog';
+const HIVE_IMAGES_ORIGIN = new URL(HIVE_IMAGES_BASE);
+const AVATAR_TIMEOUT_MS = Number(config.HIVE_AVATAR_TIMEOUT_MS) || 5000;
+const AVATAR_MAX_BYTES = 2 * 1024 * 1024;
+//avatars change when their owner changes them, so a day, never immutable
+const AVATAR_CACHE_CONTROL = 'public, max-age=86400';
+const avatarHttp = require('axios');
+
+app.get('/hive-avatar/:account', async function (req, res){
+	const account = req.params.account;
+	if (typeof account !== 'string' || !HIVE_ACCOUNT_RE.test(account)) {
+		return res.status(400).json({ error: 'invalid account' });
+	}
+	const abort = new AbortController();
+	const timer = setTimeout(() => abort.abort(), AVATAR_TIMEOUT_MS);
+	try {
+		const answer = await avatarHttp.get(HIVE_IMAGES_BASE + '/u/' + account + '/avatar', {
+			responseType: 'arraybuffer',
+			timeout: AVATAR_TIMEOUT_MS,
+			signal: abort.signal,
+			maxContentLength: AVATAR_MAX_BYTES,
+			maxRedirects: 3,
+			beforeRedirect: (options) => {
+				if (options.protocol !== HIVE_IMAGES_ORIGIN.protocol || options.host !== HIVE_IMAGES_ORIGIN.host) {
+					throw new Error('avatar redirect left ' + HIVE_IMAGES_ORIGIN.host);
+				}
+			},
+			proxy: false
+		});
+		const type = String(answer.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+		//images only, and never SVG: it can carry script, and would run on this origin
+		if (!type.startsWith('image/') || type.includes('svg')) {
+			return res.status(404).json({ error: 'no avatar' });
+		}
+		res.set('Cache-Control', AVATAR_CACHE_CONTROL);
+		res.set('X-Content-Type-Options', 'nosniff');
+		res.type(type);
+		return res.send(Buffer.from(answer.data));
+	} catch (err) {
+		//404, timeout, too large, refused redirect: the client falls back on its own
+		const status = err && err.response ? err.response.status : null;
+		if (status !== 404) {
+			console.log('hive avatar ' + account + ' failed: ' + (status || (err && err.message)));
+		}
+		return res.status(404).json({ error: 'no avatar' });
+	} finally {
+		clearTimeout(timer);
+	}
+})
+
 app.get('/:imgParam', async function (req, res){
 	const imgName = safeImageName(req.params.imgParam);
 	if (!imgName) {
