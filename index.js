@@ -420,7 +420,7 @@ const AVATAR_MAX_BYTES = 2 * 1024 * 1024;
 //like "image/png, text/html" through, which browsers read as HTML on this origin
 const AVATAR_TYPES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/avif']);
 //avatars change when their owner changes them, so a day, never immutable
-const AVATAR_CACHE_CONTROL = 'public, max-age=86400';
+//(sent as what is left of the day, see the route)
 //a miss is remembered briefly too, so repeated lookups of a missing avatar don't
 //each go to images.hive.blog
 const AVATAR_MISS_CACHE_CONTROL = 'public, max-age=300';
@@ -433,41 +433,63 @@ const AVATAR_CACHE_MAX_BYTES = 50 * 1024 * 1024;
 const AVATAR_MAX_FETCHES = Number(config.HIVE_AVATAR_MAX_FETCHES) || 20;
 const avatarHttp = require('axios');
 
-//account -> { at, avatar: { type, body } | null }, oldest first (a small LRU)
+//account -> { at, avatar: { type, body } }, oldest first (a small LRU)
 const avatarCache = new Map();
 let avatarCacheBytes = 0;
+//account -> time of the miss, kept apart (and capped on its own) so a burst of
+//made-up names can never push the real avatars out of avatarCache
+const avatarMisses = new Map();
+const AVATAR_MISSES_MAX = 5000;
 //account -> the fetch in progress, shared by identical concurrent requests
 const avatarFetches = new Map();
 
+//{ avatar, at } from the cache (avatar null for a remembered miss), or undefined
 function cachedAvatar(account) {
+	const missAt = avatarMisses.get(account);
+	if (missAt !== undefined) {
+		if (Date.now() - missAt <= AVATAR_MISS_TTL_MS) {
+			return { avatar: null, at: missAt };
+		}
+		avatarMisses.delete(account);
+	}
 	const hit = avatarCache.get(account);
 	if (!hit) {
 		return undefined;
 	}
-	if (Date.now() - hit.at > (hit.avatar ? AVATAR_HIT_TTL_MS : AVATAR_MISS_TTL_MS)) {
+	if (Date.now() - hit.at > AVATAR_HIT_TTL_MS) {
 		forgetAvatar(account);
 		return undefined;
 	}
 	avatarCache.delete(account);
 	avatarCache.set(account, hit);
-	return hit.avatar;
+	return hit;
 }
 
 function forgetAvatar(account) {
 	const hit = avatarCache.get(account);
 	if (hit) {
-		avatarCacheBytes -= hit.avatar ? hit.avatar.body.length : 0;
+		avatarCacheBytes -= hit.avatar.body.length;
 		avatarCache.delete(account);
 	}
 }
 
 function rememberAvatar(account, avatar) {
+	const at = Date.now();
 	forgetAvatar(account);
-	avatarCache.set(account, { at: Date.now(), avatar });
-	avatarCacheBytes += avatar ? avatar.body.length : 0;
+	avatarMisses.delete(account);
+	if (!avatar) {
+		avatarMisses.set(account, at);
+		if (avatarMisses.size > AVATAR_MISSES_MAX) {
+			avatarMisses.delete(avatarMisses.keys().next().value);
+		}
+		return { avatar: null, at };
+	}
+	avatarCache.set(account, { at, avatar });
+	avatarCacheBytes += avatar.body.length;
 	while (avatarCache.size > AVATAR_CACHE_MAX_ENTRIES || avatarCacheBytes > AVATAR_CACHE_MAX_BYTES) {
 		forgetAvatar(avatarCache.keys().next().value);
 	}
+	return { avatar, at };
 }
 
 //the avatar as { type, body }, or null when there is none to serve. Never throws.
@@ -513,26 +535,29 @@ app.get('/hive-avatar/:account', async function (req, res){
 	if (typeof account !== 'string' || !HIVE_ACCOUNT_RE.test(account)) {
 		return res.status(400).json({ error: 'invalid account' });
 	}
-	let avatar = cachedAvatar(account);
-	if (avatar === undefined) {
+	let entry = cachedAvatar(account);
+	if (entry === undefined) {
 		let pending = avatarFetches.get(account);
 		if (!pending) {
 			if (avatarFetches.size >= AVATAR_MAX_FETCHES) {
 				return res.status(404).json(NO_AVATAR);
 			}
-			pending = fetchAvatar(account).then((found) => {
-				rememberAvatar(account, found);
-				return found;
-			}).finally(() => avatarFetches.delete(account));
+			pending = fetchAvatar(account)
+				.then((found) => rememberAvatar(account, found))
+				.finally(() => avatarFetches.delete(account));
 			avatarFetches.set(account, pending);
 		}
-		avatar = await pending;
+		entry = await pending;
 	}
+	const avatar = entry.avatar;
 	if (!avatar) {
 		res.set('Cache-Control', AVATAR_MISS_CACHE_CONTROL);
 		return res.status(404).json(NO_AVATAR);
 	}
-	res.set('Cache-Control', AVATAR_CACHE_CONTROL);
+	//what is left of the day, so a copy kept here and then downstream is still a
+	//day old at most when its owner changes it
+	const left = Math.max(60, Math.floor((AVATAR_HIT_TTL_MS - (Date.now() - entry.at)) / 1000));
+	res.set('Cache-Control', 'public, max-age=' + left);
 	res.set('X-Content-Type-Options', 'nosniff');
 	//an image never needs to run anything, even if opened directly
 	res.set('Content-Security-Policy', "default-src 'none'; sandbox");
@@ -585,5 +610,7 @@ app.get('/:imgParam', async function (req, res){
 })
 
 
-app.listen(PORT);
-console.log('Server started on port '+PORT);
+//logged once the port is really bound, so a clash fails loudly instead
+app.listen(PORT, function () {
+	console.log('Server started on port '+PORT);
+});

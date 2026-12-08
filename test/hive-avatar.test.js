@@ -20,6 +20,9 @@ const PNG = Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex');
 let upstream;
 let upstreamPort;
 let hits = [];
+//the slow avatars are held until the test lets them go
+let releaseSlow = () => {};
+let slowGate = Promise.resolve();
 let server;
 let cwd;
 
@@ -71,11 +74,11 @@ function hive(req, res) {
 		res.writeHead(200, { 'content-type': 'image/png', 'content-encoding': 'gzip' });
 		return res.end(zlib.gzipSync(Buffer.alloc(20 * 1024 * 1024)));
 	default:
-		if (/^slow[a-z]$/.test(account || '') || account === 'dupe') { //an avatar after 300 ms
-			return setTimeout(() => {
+		if (/^slow[a-z]$/.test(account || '') || account === 'dupe') { //an avatar once released
+			return slowGate.then(() => {
 				res.writeHead(200, { 'content-type': 'image/png' });
 				res.end(PNG);
-			}, 300);
+			});
 		}
 		res.writeHead(404);
 		return res.end();
@@ -118,7 +121,8 @@ test('a valid account gets its avatar with CORS and a one-day cache', async () =
 	assert.strictEqual(res.status, 200);
 	assert.strictEqual(res.headers.get('content-type'), 'image/png');
 	assert.strictEqual(res.headers.get('access-control-allow-origin'), '*');
-	assert.strictEqual(res.headers.get('cache-control'), 'public, max-age=86400');
+	//what is left of the cached day (a second may already have gone)
+	assert.match(res.headers.get('cache-control'), /^public, max-age=(86400|86399)$/);
 	assert.strictEqual(res.headers.get('x-content-type-options'), 'nosniff');
 	assert.strictEqual(res.headers.get('content-security-policy'), "default-src 'none'; sandbox");
 	assert.deepStrictEqual(Buffer.from(await res.arrayBuffer()), PNG);
@@ -168,14 +172,28 @@ test('a missing, non-image, SVG, mixed-type, empty, oversized, zip-bomb, slow, l
 
 test('identical requests at the same time share one upstream fetch', async () => {
 	hits = [];
-	const all = await Promise.all(Array.from({ length: 5 }, () => fetch(base + '/hive-avatar/dupe')));
+	slowGate = new Promise((r) => { releaseSlow = r; });
+	const waiting = Array.from({ length: 5 }, () => fetch(base + '/hive-avatar/dupe'));
+	await new Promise((r) => setTimeout(r, 300));
+	releaseSlow();
+	const all = await Promise.all(waiting);
 	assert.deepStrictEqual(all.map((r) => r.status), [200, 200, 200, 200, 200]);
 	assert.deepStrictEqual(hits, ['/u/dupe/avatar']);
 });
 
 test('upstream fetches are capped; the overflow gets an uncached 404', async () => {
 	hits = [];
-	const all = await Promise.all('abcdef'.split('').map((c) => fetch(base + '/hive-avatar/slow' + c)));
+	slowGate = new Promise((r) => { releaseSlow = r; });
+	const waiting = 'abcdef'.split('').map((c) => fetch(base + '/hive-avatar/slow' + c));
+	//the 4 admitted fetches are held upstream, so the other 2 must come back first
+	let settled = 0;
+	await new Promise((resolve) => waiting.forEach((p) => p.then(() => { if (++settled === 2) resolve(); })));
+	//the admitted fetches may still be on their way upstream
+	for (let i = 0; i < 100 && hits.length < 4; i++) await new Promise((r) => setTimeout(r, 20));
+	assert.strictEqual(settled, 2);
+	assert.strictEqual(hits.length, 4);
+	releaseSlow();
+	const all = await Promise.all(waiting);
 	const statuses = all.map((r) => r.status);
 	assert.strictEqual(statuses.filter((s) => s === 200).length, 4);
 	assert.strictEqual(hits.length, 4);
