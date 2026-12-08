@@ -406,6 +406,165 @@ async function deleteFileAWS(fileName){
 	console.log('done');
 }*/
 
+//Hive account avatars, for clients that need them CORS-clean (the Hive Runner
+//game paints them onto WebGL textures, and images.hive.blog's final image has no
+//CORS header). The caller gives an account NAME only, never a URL, so this can
+//not be used as an open proxy: the only thing ever fetched is the avatar of a
+//valid Hive account, from images.hive.blog, and redirects may not leave that host.
+const HIVE_ACCOUNT_RE = /^[a-z][a-z0-9.-]{2,15}$/;
+const HIVE_IMAGES_BASE = config.HIVE_IMAGES_BASE || 'https://images.hive.blog';
+const HIVE_IMAGES_ORIGIN = new URL(HIVE_IMAGES_BASE);
+const AVATAR_TIMEOUT_MS = Number(config.HIVE_AVATAR_TIMEOUT_MS) || 5000;
+const AVATAR_MAX_BYTES = 2 * 1024 * 1024;
+//only these are passed through, by exact type: a looser check would let a header
+//like "image/png, text/html" through, which browsers read as HTML on this origin
+const AVATAR_TYPES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/avif']);
+//avatars change when their owner changes them, so a day, never immutable
+//(sent as what is left of the day, see the route)
+//a miss is remembered briefly too, so repeated lookups of a missing avatar don't
+//each go to images.hive.blog
+const AVATAR_MISS_CACHE_CONTROL = 'public, max-age=300';
+const AVATAR_HIT_TTL_MS = 24 * 60 * 60 * 1000;
+const AVATAR_MISS_TTL_MS = 5 * 60 * 1000;
+const AVATAR_CACHE_MAX_ENTRIES = 1000;
+const AVATAR_CACHE_MAX_BYTES = 50 * 1024 * 1024;
+//at most this many upstream fetches at once; beyond it, a 404 (not cached), so a
+//flood of names can neither exhaust memory nor get us rate-limited upstream
+const AVATAR_MAX_FETCHES = Number(config.HIVE_AVATAR_MAX_FETCHES) || 20;
+const avatarHttp = require('axios');
+
+//account -> { at, avatar: { type, body } }, oldest first (a small LRU)
+const avatarCache = new Map();
+let avatarCacheBytes = 0;
+//account -> time of the miss, kept apart (and capped on its own) so a burst of
+//made-up names can never push the real avatars out of avatarCache
+const avatarMisses = new Map();
+const AVATAR_MISSES_MAX = 5000;
+//account -> the fetch in progress, shared by identical concurrent requests
+const avatarFetches = new Map();
+
+//{ avatar, at } from the cache (avatar null for a remembered miss), or undefined
+function cachedAvatar(account) {
+	const missAt = avatarMisses.get(account);
+	if (missAt !== undefined) {
+		if (Date.now() - missAt <= AVATAR_MISS_TTL_MS) {
+			return { avatar: null, at: missAt };
+		}
+		avatarMisses.delete(account);
+	}
+	const hit = avatarCache.get(account);
+	if (!hit) {
+		return undefined;
+	}
+	if (Date.now() - hit.at > AVATAR_HIT_TTL_MS) {
+		forgetAvatar(account);
+		return undefined;
+	}
+	avatarCache.delete(account);
+	avatarCache.set(account, hit);
+	return hit;
+}
+
+function forgetAvatar(account) {
+	const hit = avatarCache.get(account);
+	if (hit) {
+		avatarCacheBytes -= hit.avatar.body.length;
+		avatarCache.delete(account);
+	}
+}
+
+function rememberAvatar(account, avatar) {
+	const at = Date.now();
+	forgetAvatar(account);
+	avatarMisses.delete(account);
+	if (!avatar) {
+		avatarMisses.set(account, at);
+		if (avatarMisses.size > AVATAR_MISSES_MAX) {
+			avatarMisses.delete(avatarMisses.keys().next().value);
+		}
+		return { avatar: null, at };
+	}
+	avatarCache.set(account, { at, avatar });
+	avatarCacheBytes += avatar.body.length;
+	while (avatarCache.size > AVATAR_CACHE_MAX_ENTRIES || avatarCacheBytes > AVATAR_CACHE_MAX_BYTES) {
+		forgetAvatar(avatarCache.keys().next().value);
+	}
+	return { avatar, at };
+}
+
+//the avatar as { type, body }, or null when there is none to serve. Never throws.
+async function fetchAvatar(account) {
+	const abort = new AbortController();
+	const timer = setTimeout(() => abort.abort(), AVATAR_TIMEOUT_MS);
+	try {
+		const answer = await avatarHttp.get(HIVE_IMAGES_BASE + '/u/' + account + '/avatar', {
+			responseType: 'arraybuffer',
+			timeout: AVATAR_TIMEOUT_MS,
+			signal: abort.signal,
+			maxContentLength: AVATAR_MAX_BYTES,
+			maxRedirects: 3,
+			beforeRedirect: (options) => {
+				if (options.protocol !== HIVE_IMAGES_ORIGIN.protocol || options.host !== HIVE_IMAGES_ORIGIN.host) {
+					throw new Error('avatar redirect left ' + HIVE_IMAGES_ORIGIN.host);
+				}
+			},
+			proxy: false
+		});
+		const type = String(answer.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+		const body = Buffer.isBuffer(answer.data) ? answer.data : Buffer.from(answer.data || []);
+		if (!AVATAR_TYPES.has(type) || body.length === 0) {
+			return null;
+		}
+		return { type, body };
+	} catch (err) {
+		//404, timeout, too large, refused redirect: the client falls back on its own
+		const status = err && err.response ? err.response.status : null;
+		if (status !== 404) {
+			console.log('hive avatar ' + account + ' failed: ' + (status || (err && err.message)));
+		}
+		return null;
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
+const NO_AVATAR = { error: 'no avatar' };
+
+app.get('/hive-avatar/:account', async function (req, res){
+	const account = req.params.account;
+	if (typeof account !== 'string' || !HIVE_ACCOUNT_RE.test(account)) {
+		return res.status(400).json({ error: 'invalid account' });
+	}
+	let entry = cachedAvatar(account);
+	if (entry === undefined) {
+		let pending = avatarFetches.get(account);
+		if (!pending) {
+			if (avatarFetches.size >= AVATAR_MAX_FETCHES) {
+				return res.status(404).json(NO_AVATAR);
+			}
+			pending = fetchAvatar(account)
+				.then((found) => rememberAvatar(account, found))
+				.finally(() => avatarFetches.delete(account));
+			avatarFetches.set(account, pending);
+		}
+		entry = await pending;
+	}
+	const avatar = entry.avatar;
+	if (!avatar) {
+		res.set('Cache-Control', AVATAR_MISS_CACHE_CONTROL);
+		return res.status(404).json(NO_AVATAR);
+	}
+	//what is left of the day, so a copy kept here and then downstream is still a
+	//day old at most when its owner changes it
+	const left = Math.max(60, Math.floor((AVATAR_HIT_TTL_MS - (Date.now() - entry.at)) / 1000));
+	res.set('Cache-Control', 'public, max-age=' + left);
+	res.set('X-Content-Type-Options', 'nosniff');
+	//an image never needs to run anything, even if opened directly
+	res.set('Content-Security-Policy', "default-src 'none'; sandbox");
+	res.type(avatar.type);
+	return res.send(avatar.body);
+})
+
 app.get('/:imgParam', async function (req, res){
 	const imgName = safeImageName(req.params.imgParam);
 	if (!imgName) {
@@ -451,5 +610,7 @@ app.get('/:imgParam', async function (req, res){
 })
 
 
-app.listen(PORT);
-console.log('Server started on port '+PORT);
+//logged once the port is really bound, so a clash fails loudly instead
+app.listen(PORT, function () {
+	console.log('Server started on port '+PORT);
+});
